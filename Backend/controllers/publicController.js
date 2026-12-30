@@ -12,6 +12,24 @@ const Service = require("../models/service");
 const Category = require("../models/category");
 const Review = require("../models/review");
 
+// Select only the cheapest IDs, then hydrate and populate in one batch
+// to retain the original service document fields and category shape.
+const primaryServicesByVendor = async (vendors, categoryFields) => {
+  if (!vendors.length) return new Map();
+  const ids = vendors.map((vendor) => vendor._id);
+  const cheapest = await Service.aggregate([
+    { $match: { isActive: true, vendorId: { $in: ids } } },
+    { $sort: { startingPrice: 1 } },
+    { $group: { _id: "$vendorId", serviceId: { $first: "$_id" } } },
+  ]);
+  const services = await Service.find({
+    _id: { $in: cheapest.map((row) => row.serviceId) },
+    vendorId: { $in: ids },
+    isActive: true,
+  }).populate("categoryId", categoryFields);
+  return new Map(services.map((service) => [String(service.vendorId), service]));
+};
+
 const isValidId = (id) => /^[a-f\d]{24}$/i.test(id);
 
 // ==========================================
@@ -23,46 +41,35 @@ const isValidId = (id) => /^[a-f\d]{24}$/i.test(id);
 // ==========================================
 const getCategories = async (req, res) => {
   try {
-    const categories = await Category.find({ isActive: true }).sort({
-      name: 1,
+    const [categories, approvedVendorIds] = await Promise.all([
+      Category.find({ isActive: true }).sort({ name: 1 }),
+      Vendor.distinct("_id", { status: "approved" }),
+    ]);
+
+    const rows = await Service.aggregate([
+      { $match: {
+        isActive: true,
+        categoryId: { $in: categories.map((category) => category._id) },
+        vendorId: { $in: approvedVendorIds },
+      } },
+      { $group: {
+        _id: "$categoryId",
+        experts: { $addToSet: "$vendorId" },
+        rating: { $avg: { $ifNull: ["$rating", 0] } },
+        startingPrice: { $min: "$startingPrice" },
+      } },
+      { $project: { expertsCount: { $size: "$experts" }, rating: 1, startingPrice: 1 } },
+    ]);
+    const stats = new Map(rows.map((row) => [String(row._id), row]));
+    const categoriesWithStats = categories.map((category) => {
+      const row = stats.get(String(category._id));
+      return {
+        ...category.toObject(),
+        expertsCount: row?.expertsCount ?? 0,
+        rating: row?.rating ?? 0,
+        startingPrice: row?.startingPrice ?? 0,
+      };
     });
-
-    const approvedVendors = await Vendor.find({ status: "approved" }).select(
-      "_id",
-    );
-    const approvedVendorIds = approvedVendors.map((v) => v._id);
-
-    const categoriesWithStats = await Promise.all(
-      categories.map(async (category) => {
-        const activeServices = await Service.find({
-          categoryId: category._id,
-          isActive: true,
-          vendorId: { $in: approvedVendorIds },
-        }).select("vendorId startingPrice rating");
-
-        const distinctVendors = new Set(
-          activeServices.map((s) => s.vendorId.toString()),
-        );
-
-        const avgRating =
-          activeServices.length > 0
-            ? activeServices.reduce((sum, s) => sum + (s.rating || 0), 0) /
-              activeServices.length
-            : 0;
-
-        const startingPrice =
-          activeServices.length > 0
-            ? Math.min(...activeServices.map((s) => s.startingPrice))
-            : 0;
-
-        return {
-          ...category.toObject(),
-          expertsCount: distinctVendors.size,
-          rating: avgRating,
-          startingPrice,
-        };
-      }),
-    );
 
     return res.status(200).json({
       success: true,
@@ -383,35 +390,24 @@ const getFeaturedExperts = async (req, res) => {
 
     // Preserve service ranking, but apply the requested limit only after
     // pending/rejected vendors have been filtered out.
-    const orderedVendors = await Promise.all(
-      vendorIds
-        .map((id) => vendors.find((vendor) => vendor._id.toString() === id.toString()))
-        .filter(Boolean)
-        .slice(0, requestedLimit)
-        .map(async (vendor) => {
-          const stats = services.find(
-            (service) => service._id.toString() === vendor._id.toString(),
-          );
-
-          const primaryService = await Service.findOne({
-            vendorId: vendor._id,
-            isActive: true,
-          })
-            .populate("categoryId", "name")
-            .sort({ startingPrice: 1 });
-
-          return {
-            ...vendor.toObject(),
-            rating: stats?.avgRating || 0,
-            jobsCount: stats?.totalBookings || 0,
-            category: primaryService?.categoryId?.name || "Service Provider",
-            // Reuse existing vendor service media when a professional has
-            // not uploaded a separate profile photo.
-            coverImage: primaryService?.coverImage || "",
-            images: primaryService?.images || [],
-          };
-        }),
+    const byId = new Map(vendors.map((vendor) => [String(vendor._id), vendor]));
+    const ranked = services.filter((row) => byId.has(String(row._id))).slice(0, requestedLimit);
+    const primary = await primaryServicesByVendor(
+      ranked.map((row) => byId.get(String(row._id))),
+      "name",
     );
+    const orderedVendors = ranked.map((stats) => {
+      const vendor = byId.get(String(stats._id));
+      const service = primary.get(String(stats._id));
+      return {
+        ...vendor.toObject(),
+        rating: stats.avgRating || 0,
+        jobsCount: stats.totalBookings || 0,
+        category: service?.categoryId?.name || "Service Provider",
+        coverImage: service?.coverImage || "",
+        images: service?.images || [],
+      };
+    });
 
     return res.status(200).json({
       success: true,
@@ -478,34 +474,27 @@ const getVendors = async (req, res) => {
     // Each card needs one representative service (category + price) and a
     // rating/review count — attach the vendor's cheapest active service and
     // review stats without inventing any new fields on Vendor itself.
-    let vendorsWithSummary = await Promise.all(
-      vendors.map(async (vendor) => {
-        const primaryService = await Service.findOne({
-          vendorId: vendor._id,
-          isActive: true,
-        })
-          .populate("categoryId", "name slug")
-          .sort({ startingPrice: 1 });
-
-        const reviewStats = await Review.aggregate([
-          { $match: { vendorId: vendor._id } },
-          {
-            $group: {
-              _id: null,
-              avgRating: { $avg: "$rating" },
-              totalReviews: { $sum: 1 },
-            },
-          },
-        ]);
-
-        return {
-          vendor,
-          primaryService,
-          rating: reviewStats[0]?.avgRating || 0,
-          totalReviews: reviewStats[0]?.totalReviews || 0,
-        };
-      }),
-    );
+    const [primary, reviews] = await Promise.all([
+      primaryServicesByVendor(vendors, "name slug"),
+      Review.aggregate([
+        { $match: { vendorId: { $in: vendors.map((vendor) => vendor._id) } } },
+        { $group: {
+          _id: "$vendorId",
+          avgRating: { $avg: "$rating" },
+          totalReviews: { $sum: 1 },
+        } },
+      ]),
+    ]);
+    const stats = new Map(reviews.map((row) => [String(row._id), row]));
+    let vendorsWithSummary = vendors.map((vendor) => {
+      const id = String(vendor._id);
+      return {
+        vendor,
+        primaryService: primary.get(id) ?? null,
+        rating: stats.get(id)?.avgRating || 0,
+        totalReviews: stats.get(id)?.totalReviews || 0,
+      };
+    });
 
     // Rating/price depend on the computed summary above, not the raw Vendor
     // doc, so they can only be filtered here — not as part of vendorFilter.
